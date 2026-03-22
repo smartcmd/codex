@@ -922,20 +922,26 @@ impl App {
         &self,
         tui: &mut tui::Tui,
         cfg: codex_core::config::Config,
+        initial_user_message: Option<crate::chatwidget::UserMessage>,
+        initial_collaboration_mask: Option<codex_protocol::config_types::CollaborationModeMask>,
     ) -> crate::chatwidget::ChatWidgetInit {
+        let model = cfg
+            .model
+            .clone()
+            .or_else(|| Some(self.chat_widget.current_model().to_string()));
         crate::chatwidget::ChatWidgetInit {
             config: cfg,
             frame_requester: tui.frame_requester(),
             app_event_tx: self.app_event_tx.clone(),
-            // Fork/resume bootstraps here don't carry any prefilled message content.
-            initial_user_message: None,
+            initial_user_message,
+            initial_collaboration_mask,
             enhanced_keys_supported: self.enhanced_keys_supported,
             auth_manager: self.auth_manager.clone(),
             models_manager: self.server.get_models_manager(),
             feedback: self.feedback.clone(),
             is_first_run: false,
             feedback_audience: self.feedback_audience,
-            model: Some(self.chat_widget.current_model().to_string()),
+            model,
             startup_tooltip_override: None,
             status_line_invalid_items_warned: self.status_line_invalid_items_warned.clone(),
             session_telemetry: self.session_telemetry.clone(),
@@ -1961,7 +1967,8 @@ impl App {
         self.active_thread_id = Some(thread_id);
         self.active_thread_rx = Some(receiver);
 
-        let init = self.chatwidget_init_for_forked_or_resumed_thread(tui, self.config.clone());
+        let init =
+            self.chatwidget_init_for_forked_or_resumed_thread(tui, self.config.clone(), None, None);
         let codex_op_tx = if let Some(thread) = live_thread {
             crate::chatwidget::spawn_op_forwarder(thread)
         } else {
@@ -2018,13 +2025,25 @@ impl App {
         self.refresh_status_surfaces();
     }
 
-    async fn start_fresh_session_with_summary_hint(&mut self, tui: &mut tui::Tui) {
+    async fn start_fresh_session_with_summary_hint(
+        &mut self,
+        tui: &mut tui::Tui,
+        initial_prompt: Option<String>,
+        initial_collaboration_mask: Option<codex_protocol::config_types::CollaborationModeMask>,
+    ) {
         // Start a fresh in-memory session while preserving resumability via persisted rollout
         // history.
         self.refresh_in_memory_config_from_disk_best_effort("starting a new thread")
             .await;
-        let model = self.chat_widget.current_model().to_string();
-        let config = self.fresh_session_config();
+        let mut config = self.fresh_session_config();
+        if let Some(mask) = initial_collaboration_mask.as_ref() {
+            if let Some(model) = mask.model.as_ref() {
+                config.model = Some(model.clone());
+            }
+            if let Some(reasoning_effort) = mask.reasoning_effort {
+                config.model_reasoning_effort = reasoning_effort;
+            }
+        }
         let summary = session_summary(
             self.chat_widget.token_usage(),
             self.chat_widget.thread_id(),
@@ -2042,24 +2061,12 @@ impl App {
                 "failed to close all threads"
             );
         }
-        let init = crate::chatwidget::ChatWidgetInit {
+        let init = self.chatwidget_init_for_forked_or_resumed_thread(
+            tui,
             config,
-            frame_requester: tui.frame_requester(),
-            app_event_tx: self.app_event_tx.clone(),
-            // New sessions start without prefilled message content.
-            initial_user_message: None,
-            enhanced_keys_supported: self.enhanced_keys_supported,
-            auth_manager: self.auth_manager.clone(),
-            models_manager: self.server.get_models_manager(),
-            feedback: self.feedback.clone(),
-            is_first_run: false,
-            feedback_audience: self.feedback_audience,
-            model: Some(model),
-            startup_tooltip_override: None,
-            status_line_invalid_items_warned: self.status_line_invalid_items_warned.clone(),
-            session_telemetry: self.session_telemetry.clone(),
-            terminal_title_invalid_items_warned: self.terminal_title_invalid_items_warned.clone(),
-        };
+            crate::chatwidget::create_initial_user_message(initial_prompt, Vec::new(), Vec::new()),
+            initial_collaboration_mask,
+        );
         self.replace_chat_widget(ChatWidget::new(init, self.server.clone()));
         self.reset_thread_event_state();
         if let Some(summary) = summary {
@@ -2075,6 +2082,12 @@ impl App {
 
     fn fresh_session_config(&self) -> Config {
         let mut config = self.config.clone();
+        config.model = Some(
+            self.chat_widget
+                .current_collaboration_mode()
+                .model()
+                .to_string(),
+        );
         config.service_tier = self.chat_widget.current_service_tier();
         config
     }
@@ -2292,6 +2305,7 @@ impl App {
                         // CLI prompt args are plain strings, so they don't provide element ranges.
                         Vec::new(),
                     ),
+                    initial_collaboration_mask: None,
                     enhanced_keys_supported,
                     auth_manager: auth_manager.clone(),
                     models_manager: thread_manager.get_models_manager(),
@@ -2330,6 +2344,7 @@ impl App {
                         // CLI prompt args are plain strings, so they don't provide element ranges.
                         Vec::new(),
                     ),
+                    initial_collaboration_mask: None,
                     enhanced_keys_supported,
                     auth_manager: auth_manager.clone(),
                     models_manager: thread_manager.get_models_manager(),
@@ -2374,6 +2389,7 @@ impl App {
                         // CLI prompt args are plain strings, so they don't provide element ranges.
                         Vec::new(),
                     ),
+                    initial_collaboration_mask: None,
                     enhanced_keys_supported,
                     auth_manager: auth_manager.clone(),
                     models_manager: thread_manager.get_models_manager(),
@@ -2647,13 +2663,33 @@ impl App {
     async fn handle_event(&mut self, tui: &mut tui::Tui, event: AppEvent) -> Result<AppRunControl> {
         match event {
             AppEvent::NewSession => {
-                self.start_fresh_session_with_summary_hint(tui).await;
+                self.start_fresh_session_with_summary_hint(tui, None, None)
+                    .await;
             }
             AppEvent::ClearUi => {
                 self.clear_terminal_ui(tui, /*redraw_header*/ false)?;
                 self.reset_app_ui_state_after_clear();
 
-                self.start_fresh_session_with_summary_hint(tui).await;
+                self.start_fresh_session_with_summary_hint(tui, None, None)
+                    .await;
+            }
+            AppEvent::ImplementPlanInFreshSession {
+                plan_path,
+                collaboration_mode,
+            } => {
+                self.clear_terminal_ui(tui, /*redraw_header*/ false)?;
+                self.reset_app_ui_state_after_clear();
+
+                let plan_path = plan_path.display();
+                let prompt = format!(
+                    "Read the plan from {plan_path} and implement it. This is a fresh session, so use that file as the source of truth."
+                );
+                self.start_fresh_session_with_summary_hint(
+                    tui,
+                    Some(prompt),
+                    Some(collaboration_mode),
+                )
+                .await;
             }
             AppEvent::OpenResumePicker => {
                 match crate::resume_picker::run_resume_picker(
@@ -2718,6 +2754,8 @@ impl App {
                                 let init = self.chatwidget_init_for_forked_or_resumed_thread(
                                     tui,
                                     self.config.clone(),
+                                    None,
+                                    None,
                                 );
                                 self.replace_chat_widget(ChatWidget::new_from_existing(
                                     init,
@@ -2789,6 +2827,8 @@ impl App {
                                 let init = self.chatwidget_init_for_forked_or_resumed_thread(
                                     tui,
                                     self.config.clone(),
+                                    None,
+                                    None,
                                 );
                                 self.replace_chat_widget(ChatWidget::new_from_existing(
                                     init,
@@ -7373,6 +7413,38 @@ guardian_approval = true
             config.service_tier,
             Some(codex_protocol::config_types::ServiceTier::Fast)
         );
+    }
+
+    #[tokio::test]
+    async fn fresh_session_config_uses_current_model() {
+        let mut app = make_test_app().await;
+        app.config.model = Some("gpt-configured".to_string());
+        app.chat_widget.set_model("gpt-session");
+
+        let config = app.fresh_session_config();
+
+        assert_eq!(config.model.as_deref(), Some("gpt-session"));
+    }
+
+    #[tokio::test]
+    async fn fresh_session_config_keeps_default_mode_model_when_plan_mode_is_active() {
+        let mut app = make_test_app().await;
+        app.config.model = Some("gpt-configured".to_string());
+        app.chat_widget
+            .set_feature_enabled(Feature::CollaborationModes, true);
+        app.chat_widget.set_model("gpt-default");
+
+        let mut plan_mask = crate::collaboration_modes::mask_for_kind(
+            app.server.get_models_manager().as_ref(),
+            ModeKind::Plan,
+        )
+        .expect("expected plan collaboration mode");
+        plan_mask.model = Some("gpt-plan".to_string());
+        app.chat_widget.set_collaboration_mask(plan_mask);
+
+        let config = app.fresh_session_config();
+
+        assert_eq!(config.model.as_deref(), Some("gpt-default"));
     }
 
     #[tokio::test]

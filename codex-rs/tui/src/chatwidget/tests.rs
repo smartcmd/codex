@@ -18,6 +18,7 @@ use crate::history_cell::UserHistoryCell;
 use crate::test_backend::VT100Backend;
 use crate::tui::FrameRequester;
 use assert_matches::assert_matches;
+use codex_app_server_protocol::ConfigLayerSource;
 use codex_core::CodexAuth;
 use codex_core::config::ApprovalsReviewer;
 use codex_core::config::Config;
@@ -29,6 +30,7 @@ use codex_core::config::types::Notifications;
 use codex_core::config::types::WindowsSandboxModeToml;
 use codex_core::config_loader::AppRequirementToml;
 use codex_core::config_loader::AppsRequirementsToml;
+use codex_core::config_loader::ConfigLayerEntry;
 use codex_core::config_loader::ConfigLayerStack;
 use codex_core::config_loader::ConfigRequirements;
 use codex_core::config_loader::ConfigRequirementsToml;
@@ -1770,6 +1772,7 @@ async fn helpers_are_available_and_do_not_panic() {
         frame_requester: FrameRequester::test_dummy(),
         app_event_tx: tx,
         initial_user_message: None,
+        initial_collaboration_mask: None,
         enhanced_keys_supported: false,
         auth_manager,
         models_manager: thread_manager.get_models_manager(),
@@ -1879,6 +1882,8 @@ async fn make_chatwidget_manual(
         plan_stream_controller: None,
         pending_guardian_review_status: PendingGuardianReviewStatus::default(),
         last_copyable_output: None,
+        persisted_plan_path: None,
+        persisted_plan_error: None,
         running_commands: HashMap::new(),
         pending_collab_spawn_requests: HashMap::new(),
         suppressed_exec_calls: HashSet::new(),
@@ -2473,6 +2478,8 @@ async fn rate_limit_switch_prompt_popup_snapshot() {
 #[tokio::test]
 async fn plan_implementation_popup_snapshot() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
+    let temp_dir = tempdir().expect("tempdir");
+    chat.persisted_plan_path = Some(temp_dir.path().join(PLAN_FILE_NAME));
     chat.open_plan_implementation_prompt();
 
     let popup = render_bottom_popup(&chat, 80);
@@ -2482,11 +2489,22 @@ async fn plan_implementation_popup_snapshot() {
 #[tokio::test]
 async fn plan_implementation_popup_no_selected_snapshot() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
+    let temp_dir = tempdir().expect("tempdir");
+    chat.persisted_plan_path = Some(temp_dir.path().join(PLAN_FILE_NAME));
     chat.open_plan_implementation_prompt();
     chat.handle_key_event(KeyEvent::from(KeyCode::Down));
 
     let popup = render_bottom_popup(&chat, 80);
     assert_snapshot!("plan_implementation_popup_no_selected", popup);
+}
+
+#[tokio::test]
+async fn plan_implementation_popup_without_persisted_plan_snapshot() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
+    chat.open_plan_implementation_prompt();
+
+    let popup = render_bottom_popup(&chat, 80);
+    assert_snapshot!("plan_implementation_popup_without_persisted_plan", popup);
 }
 
 #[tokio::test]
@@ -2506,6 +2524,170 @@ async fn plan_implementation_popup_yes_emits_submit_message_event() {
     };
     assert_eq!(text, PLAN_IMPLEMENTATION_CODING_MESSAGE);
     assert_eq!(collaboration_mode.mode, Some(ModeKind::Default));
+}
+
+#[tokio::test]
+async fn plan_implementation_popup_clear_context_emits_fresh_session_event() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
+    let temp_dir = tempdir().expect("tempdir");
+    let plan_path = temp_dir.path().join(PLAN_FILE_NAME);
+    chat.persisted_plan_path = Some(plan_path.clone());
+    chat.open_plan_implementation_prompt();
+
+    chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+
+    let event = rx.try_recv().expect("expected AppEvent");
+    let AppEvent::ImplementPlanInFreshSession {
+        plan_path: emitted_path,
+        collaboration_mode,
+    } = event
+    else {
+        panic!("expected ImplementPlanInFreshSession, got {event:?}");
+    };
+    assert_eq!(emitted_path, plan_path);
+    assert_eq!(collaboration_mode.mode, Some(ModeKind::Default));
+}
+
+#[tokio::test]
+async fn plan_item_completed_persists_and_overwrites_plan_md() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
+    let temp_dir = tempdir().expect("tempdir");
+    let cwd = temp_dir.path().to_path_buf();
+    let plan_path = cwd.join(PLAN_FILE_DIR_NAME).join(PLAN_FILE_NAME);
+    chat.config.cwd = cwd.clone();
+    chat.current_cwd = Some(cwd);
+
+    chat.on_plan_item_completed("First plan".to_string(), false);
+    assert_eq!(
+        std::fs::read_to_string(&plan_path).expect("read first PLAN.md"),
+        "First plan"
+    );
+    assert_eq!(
+        chat.persisted_plan_path.as_deref(),
+        Some(plan_path.as_path())
+    );
+
+    chat.on_plan_item_completed("Second plan".to_string(), false);
+    assert_eq!(
+        std::fs::read_to_string(&plan_path).expect("read overwritten PLAN.md"),
+        "Second plan"
+    );
+    assert_eq!(
+        chat.persisted_plan_path.as_deref(),
+        Some(plan_path.as_path())
+    );
+}
+
+#[tokio::test]
+async fn plan_item_completed_does_not_overwrite_existing_plan_md() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
+    let temp_dir = tempdir().expect("tempdir");
+    let cwd = temp_dir.path().to_path_buf();
+    let root_plan_path = cwd.join(PLAN_FILE_NAME);
+    let plan_path = cwd.join(PLAN_FILE_DIR_NAME).join(PLAN_FILE_NAME);
+    chat.config.cwd = cwd.clone();
+    chat.current_cwd = Some(cwd);
+    std::fs::write(&root_plan_path, "Existing plan").expect("write existing PLAN.md");
+
+    chat.on_plan_item_completed("New plan".to_string(), false);
+
+    assert_eq!(
+        std::fs::read_to_string(&root_plan_path).expect("read preserved root PLAN.md"),
+        "Existing plan"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&plan_path).expect("read persisted .codex PLAN.md"),
+        "New plan"
+    );
+    assert_eq!(
+        chat.persisted_plan_path.as_deref(),
+        Some(plan_path.as_path())
+    );
+    assert_eq!(chat.persisted_plan_error, None);
+}
+
+#[tokio::test]
+async fn replayed_plan_item_does_not_persist_plan_md() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
+    let temp_dir = tempdir().expect("tempdir");
+    let cwd = temp_dir.path().to_path_buf();
+    let plan_path = cwd.join(PLAN_FILE_DIR_NAME).join(PLAN_FILE_NAME);
+    chat.config.cwd = cwd.clone();
+    chat.current_cwd = Some(cwd);
+
+    chat.handle_codex_event_replay(Event {
+        id: "turn-1".into(),
+        msg: EventMsg::ItemCompleted(ItemCompletedEvent {
+            thread_id: ThreadId::new(),
+            turn_id: "turn-1".to_string(),
+            item: TurnItem::Plan(PlanItem {
+                id: "plan-1".to_string(),
+                text: "Replayed plan".to_string(),
+            }),
+        }),
+    });
+
+    assert!(
+        !plan_path.exists(),
+        "replayed plan should not persist to disk"
+    );
+    assert_eq!(chat.persisted_plan_path, None);
+    assert_eq!(chat.persisted_plan_error, None);
+}
+
+#[tokio::test]
+async fn plan_item_completed_persists_to_innermost_project_dot_codex() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
+    let temp_dir = tempdir().expect("tempdir");
+    let outer = temp_dir.path().join("outer");
+    let inner = outer.join("inner");
+    let outer_dot_codex = outer.join(".codex");
+    let inner_dot_codex = inner.join(".codex");
+    std::fs::create_dir_all(&outer_dot_codex).expect("create outer .codex");
+    std::fs::create_dir_all(&inner_dot_codex).expect("create inner .codex");
+
+    chat.config.cwd = inner.clone();
+    chat.current_cwd = Some(inner);
+    chat.config.config_layer_stack = ConfigLayerStack::new(
+        vec![
+            ConfigLayerEntry::new(
+                ConfigLayerSource::Project {
+                    dot_codex_folder: AbsolutePathBuf::from_absolute_path(&outer_dot_codex)
+                        .expect("absolute outer .codex"),
+                },
+                TomlValue::Table(Default::default()),
+            ),
+            ConfigLayerEntry::new(
+                ConfigLayerSource::Project {
+                    dot_codex_folder: AbsolutePathBuf::from_absolute_path(&inner_dot_codex)
+                        .expect("absolute inner .codex"),
+                },
+                TomlValue::Table(Default::default()),
+            ),
+        ],
+        ConfigRequirements::default(),
+        ConfigRequirementsToml::default(),
+    )
+    .expect("project layer stack");
+
+    chat.on_plan_item_completed("Nested plan".to_string(), false);
+
+    let outer_plan_path = outer_dot_codex.join(PLAN_FILE_NAME);
+    let inner_plan_path = inner_dot_codex.join(PLAN_FILE_NAME);
+    assert!(
+        !outer_plan_path.exists(),
+        "outer project plan should stay untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&inner_plan_path).expect("read inner PLAN.md"),
+        "Nested plan"
+    );
+    assert_eq!(
+        chat.persisted_plan_path.as_deref(),
+        Some(inner_plan_path.as_path())
+    );
+    assert_eq!(chat.persisted_plan_error, None);
 }
 
 #[tokio::test]
@@ -3037,7 +3219,7 @@ async fn plan_implementation_popup_shows_once_when_replay_precedes_live_turn_com
 
     chat.on_task_started();
     chat.on_plan_delta("- Step 1\n- Step 2\n".to_string());
-    chat.on_plan_item_completed("- Step 1\n- Step 2\n".to_string());
+    chat.on_plan_item_completed("- Step 1\n- Step 2\n".to_string(), false);
 
     chat.replay_initial_messages(vec![EventMsg::TurnComplete(TurnCompleteEvent {
         turn_id: "turn-1".to_string(),
@@ -3161,7 +3343,7 @@ async fn plan_implementation_popup_shows_after_proposed_plan_output() {
 
     chat.on_task_started();
     chat.on_plan_delta("- Step 1\n- Step 2\n".to_string());
-    chat.on_plan_item_completed("- Step 1\n- Step 2\n".to_string());
+    chat.on_plan_item_completed("- Step 1\n- Step 2\n".to_string(), false);
     chat.on_task_complete(None, false);
 
     let popup = render_bottom_popup(&chat, 80);
@@ -3187,6 +3369,7 @@ async fn plan_implementation_popup_skips_when_steer_follows_proposed_plan() {
 - Step 2
 "
         .to_string(),
+        false,
     );
     chat.bottom_pane
         .set_composer_text("Please continue.".to_string(), Vec::new(), Vec::new());
@@ -3228,6 +3411,7 @@ async fn plan_implementation_popup_shows_after_new_plan_follows_steer() {
         "- Initial plan
 "
         .to_string(),
+        false,
     );
     chat.bottom_pane
         .set_composer_text("Please revise.".to_string(), Vec::new(), Vec::new());
@@ -3249,6 +3433,7 @@ async fn plan_implementation_popup_shows_after_new_plan_follows_steer() {
         "- Revised plan
 "
         .to_string(),
+        false,
     );
     chat.on_task_complete(None, false);
 
@@ -3958,7 +4143,7 @@ async fn plan_completion_restores_status_indicator_after_streaming_plan_output()
     assert_eq!(chat.bottom_pane.status_indicator_visible(), false);
     assert_eq!(chat.bottom_pane.is_task_running(), true);
 
-    chat.on_plan_item_completed("- Step 1\n".to_string());
+    chat.on_plan_item_completed("- Step 1\n".to_string(), false);
 
     assert_eq!(chat.bottom_pane.status_indicator_visible(), true);
     assert_eq!(chat.bottom_pane.is_task_running(), true);
@@ -5720,6 +5905,7 @@ async fn collaboration_modes_defaults_to_code_on_startup() {
         frame_requester: FrameRequester::test_dummy(),
         app_event_tx: AppEventSender::new(unbounded_channel::<AppEvent>().0),
         initial_user_message: None,
+        initial_collaboration_mask: None,
         enhanced_keys_supported: false,
         auth_manager,
         models_manager: thread_manager.get_models_manager(),
@@ -5736,6 +5922,103 @@ async fn collaboration_modes_defaults_to_code_on_startup() {
     let chat = ChatWidget::new(init, thread_manager);
     assert_eq!(chat.active_collaboration_mode_kind(), ModeKind::Default);
     assert_eq!(chat.current_model(), resolved_model);
+}
+
+#[tokio::test]
+async fn initial_collaboration_mask_applies_to_initial_prompt_submit() {
+    let codex_home = tempdir().expect("tempdir");
+    let cfg = ConfigBuilder::default()
+        .codex_home(codex_home.path().to_path_buf())
+        .cli_overrides(vec![(
+            "features.collaboration_modes".to_string(),
+            TomlValue::Boolean(true),
+        )])
+        .build()
+        .await
+        .expect("config");
+    let expected_model = "gpt-5.3-codex".to_string();
+    let expected_effort = Some(ReasoningEffortConfig::High);
+    let session_telemetry = test_session_telemetry(&cfg, expected_model.as_str());
+    let thread_manager = Arc::new(
+        codex_core::test_support::thread_manager_with_models_provider(
+            CodexAuth::from_api_key("test"),
+            cfg.model_provider.clone(),
+        ),
+    );
+    let auth_manager =
+        codex_core::test_support::auth_manager_from_auth(CodexAuth::from_api_key("test"));
+    let (op_tx, mut op_rx) = unbounded_channel::<Op>();
+    let init = ChatWidgetInit {
+        config: cfg,
+        frame_requester: FrameRequester::test_dummy(),
+        app_event_tx: AppEventSender::new(unbounded_channel::<AppEvent>().0),
+        initial_user_message: create_initial_user_message(
+            Some("Implement the plan from PLAN.md.".to_string()),
+            Vec::new(),
+            Vec::new(),
+        ),
+        initial_collaboration_mask: Some(codex_protocol::config_types::CollaborationModeMask {
+            name: "Default".to_string(),
+            mode: Some(ModeKind::Default),
+            model: Some(expected_model.clone()),
+            reasoning_effort: Some(expected_effort),
+            developer_instructions: None,
+        }),
+        enhanced_keys_supported: false,
+        auth_manager,
+        models_manager: thread_manager.get_models_manager(),
+        feedback: codex_feedback::CodexFeedback::new(),
+        is_first_run: false,
+        feedback_audience: FeedbackAudience::External,
+        model: Some(expected_model.clone()),
+        startup_tooltip_override: None,
+        status_line_invalid_items_warned: Arc::new(AtomicBool::new(false)),
+        terminal_title_invalid_items_warned: Arc::new(AtomicBool::new(false)),
+        session_telemetry,
+    };
+
+    let mut chat = ChatWidget::new_with_op_sender(init, op_tx);
+    let session_dir = tempdir().expect("tempdir");
+    chat.handle_codex_event(Event {
+        id: "session".to_string(),
+        msg: EventMsg::SessionConfigured(SessionConfiguredEvent {
+            session_id: ThreadId::new(),
+            forked_from_id: None,
+            thread_name: None,
+            model: expected_model.clone(),
+            model_provider_id: "test-provider".to_string(),
+            service_tier: None,
+            approval_policy: AskForApproval::Never,
+            approvals_reviewer: ApprovalsReviewer::User,
+            sandbox_policy: SandboxPolicy::new_read_only_policy(),
+            cwd: session_dir.path().to_path_buf(),
+            reasoning_effort: expected_effort,
+            history_log_id: 0,
+            history_entry_count: 0,
+            initial_messages: None,
+            network_proxy: None,
+            rollout_path: Some(PathBuf::new()),
+        }),
+    });
+
+    match next_submit_op(&mut op_rx) {
+        Op::UserTurn {
+            model,
+            effort,
+            collaboration_mode:
+                Some(CollaborationMode {
+                    mode: ModeKind::Default,
+                    settings,
+                }),
+            ..
+        } => {
+            assert_eq!(model, expected_model);
+            assert_eq!(effort, expected_effort);
+            assert_eq!(settings.model, "gpt-5.3-codex");
+            assert_eq!(settings.reasoning_effort, expected_effort);
+        }
+        other => panic!("expected Op::UserTurn with initial collaboration mode, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -5771,6 +6054,7 @@ async fn experimental_mode_plan_is_ignored_on_startup() {
         frame_requester: FrameRequester::test_dummy(),
         app_event_tx: AppEventSender::new(unbounded_channel::<AppEvent>().0),
         initial_user_message: None,
+        initial_collaboration_mask: None,
         enhanced_keys_supported: false,
         auth_manager,
         models_manager: thread_manager.get_models_manager(),

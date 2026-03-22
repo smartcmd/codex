@@ -181,8 +181,11 @@ use unicode_segmentation::UnicodeSegmentation;
 const DEFAULT_MODEL_DISPLAY_NAME: &str = "loading";
 const PLAN_IMPLEMENTATION_TITLE: &str = "Implement this plan?";
 const PLAN_IMPLEMENTATION_YES: &str = "Yes, implement this plan";
+const PLAN_IMPLEMENTATION_CLEAR_CONTEXT: &str = "Yes, clear context then implement";
 const PLAN_IMPLEMENTATION_NO: &str = "No, stay in Plan mode";
 const PLAN_IMPLEMENTATION_CODING_MESSAGE: &str = "Implement the plan.";
+const PLAN_FILE_DIR_NAME: &str = ".codex";
+const PLAN_FILE_NAME: &str = "PLAN.md";
 const MULTI_AGENT_ENABLE_TITLE: &str = "Enable subagents?";
 const MULTI_AGENT_ENABLE_YES: &str = "Yes, enable";
 const MULTI_AGENT_ENABLE_NO: &str = "Not now";
@@ -490,6 +493,7 @@ pub(crate) struct ChatWidgetInit {
     pub(crate) frame_requester: FrameRequester,
     pub(crate) app_event_tx: AppEventSender,
     pub(crate) initial_user_message: Option<UserMessage>,
+    pub(crate) initial_collaboration_mask: Option<CollaborationModeMask>,
     pub(crate) enhanced_keys_supported: bool,
     pub(crate) auth_manager: Arc<AuthManager>,
     pub(crate) models_manager: Arc<ModelsManager>,
@@ -821,6 +825,10 @@ pub(crate) struct ChatWidget {
     current_rollout_path: Option<PathBuf>,
     // Current working directory (if known)
     current_cwd: Option<PathBuf>,
+    // Persisted plan file path for the current turn.
+    persisted_plan_path: Option<PathBuf>,
+    // Plan persistence error recorded for the current turn.
+    persisted_plan_error: Option<String>,
     // Runtime network proxy bind addresses from SessionConfigured.
     session_network_proxy: Option<codex_protocol::protocol::SessionNetworkProxyRuntime>,
     // Shared latch so we only warn once about invalid status-line item IDs.
@@ -1638,22 +1646,26 @@ impl ChatWidget {
         self.request_redraw();
     }
 
-    fn on_plan_item_completed(&mut self, text: String) {
+    fn on_plan_item_completed(&mut self, text: String, from_replay: bool) {
         let streamed_plan = self.plan_delta_buffer.trim().to_string();
         let plan_text = if text.trim().is_empty() {
             streamed_plan
         } else {
             text
         };
+        let has_plan_text = !plan_text.trim().is_empty();
         if !plan_text.trim().is_empty() {
             self.last_copyable_output = Some(plan_text.clone());
+            if !from_replay {
+                self.persist_plan_to_file(&plan_text);
+            }
         }
         // Plan commit ticks can hide the status row; remember whether we streamed plan output so
         // completion can restore it once stream queues are idle.
         let should_restore_after_stream = self.plan_stream_controller.is_some();
         self.plan_delta_buffer.clear();
         self.plan_item_active = false;
-        self.saw_plan_item_this_turn = true;
+        self.saw_plan_item_this_turn = has_plan_text;
         let finalized_streamed_cell =
             if let Some(mut controller) = self.plan_stream_controller.take() {
                 controller.finalize()
@@ -1728,6 +1740,8 @@ impl ChatWidget {
         self.last_plan_progress = None;
         self.plan_delta_buffer.clear();
         self.plan_item_active = false;
+        self.persisted_plan_path = None;
+        self.persisted_plan_error = None;
         self.adaptive_chunking.reset();
         self.plan_stream_controller = None;
         self.turn_runtime_metrics = RuntimeMetricsSummary::default();
@@ -1846,9 +1860,50 @@ impl ChatWidget {
         self.open_plan_implementation_prompt();
     }
 
+    fn persist_plan_to_file(&mut self, plan_text: &str) {
+        let cwd = self.current_cwd.as_ref().unwrap_or(&self.config.cwd);
+        let project_root = self
+            .config
+            .config_layer_stack
+            .get_layers(
+                ConfigLayerStackOrdering::HighestPrecedenceFirst,
+                /*include_disabled*/ true,
+            )
+            .iter()
+            .find_map(|layer| match &layer.name {
+                ConfigLayerSource::Project { dot_codex_folder } => dot_codex_folder
+                    .as_path()
+                    .parent()
+                    .filter(|root| cwd.starts_with(root))
+                    .map(Path::to_path_buf),
+                _ => None,
+            })
+            .or_else(|| get_git_repo_root(cwd))
+            .unwrap_or_else(|| cwd.to_path_buf());
+        let plan_dir = project_root.join(PLAN_FILE_DIR_NAME);
+        let path = plan_dir.join(PLAN_FILE_NAME);
+        if let Err(err) = std::fs::create_dir_all(&plan_dir) {
+            warn!(path = %plan_dir.display(), error = %err, "failed to create plan directory");
+            self.persisted_plan_path = None;
+            self.persisted_plan_error = Some(err.to_string());
+            return;
+        }
+        match std::fs::write(&path, plan_text) {
+            Ok(()) => {
+                self.persisted_plan_path = Some(path);
+                self.persisted_plan_error = None;
+            }
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "failed to persist plan");
+                self.persisted_plan_path = None;
+                self.persisted_plan_error = Some(err.to_string());
+            }
+        }
+    }
+
     fn open_plan_implementation_prompt(&mut self) {
         let default_mask = collaboration_modes::default_mode_mask(self.models_manager.as_ref());
-        let (implement_actions, implement_disabled_reason) = match default_mask {
+        let (implement_actions, implement_disabled_reason) = match default_mask.clone() {
             Some(mask) => {
                 let user_text = PLAN_IMPLEMENTATION_CODING_MESSAGE.to_string();
                 let actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
@@ -1861,6 +1916,27 @@ impl ChatWidget {
             }
             None => (Vec::new(), Some("Default mode unavailable".to_string())),
         };
+        let (clear_context_actions, clear_context_disabled_reason) =
+            match (default_mask, self.persisted_plan_path.clone()) {
+                (Some(mask), Some(plan_path)) => {
+                    let actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
+                        tx.send(AppEvent::ImplementPlanInFreshSession {
+                            plan_path: plan_path.clone(),
+                            collaboration_mode: mask.clone(),
+                        });
+                    })];
+                    (actions, None)
+                }
+                _ => (
+                    Vec::new(),
+                    Some(
+                        implement_disabled_reason
+                            .clone()
+                            .or_else(|| self.persisted_plan_error.clone())
+                            .unwrap_or_else(|| "PLAN.md unavailable".to_string()),
+                    ),
+                ),
+            };
         let items = vec![
             SelectionItem {
                 name: PLAN_IMPLEMENTATION_YES.to_string(),
@@ -1869,6 +1945,16 @@ impl ChatWidget {
                 is_current: false,
                 actions: implement_actions,
                 disabled_reason: implement_disabled_reason,
+                dismiss_on_select: true,
+                ..Default::default()
+            },
+            SelectionItem {
+                name: PLAN_IMPLEMENTATION_CLEAR_CONTEXT.to_string(),
+                description: Some("Clear UI, start fresh, and implement from PLAN.md.".to_string()),
+                selected_description: None,
+                is_current: false,
+                actions: clear_context_actions,
+                disabled_reason: clear_context_disabled_reason,
                 dismiss_on_select: true,
                 ..Default::default()
             },
@@ -3573,6 +3659,7 @@ impl ChatWidget {
             frame_requester,
             app_event_tx,
             initial_user_message,
+            initial_collaboration_mask,
             enhanced_keys_supported,
             auth_manager,
             models_manager,
@@ -3597,8 +3684,9 @@ impl ChatWidget {
         let model_for_header = model
             .clone()
             .unwrap_or_else(|| DEFAULT_MODEL_DISPLAY_NAME.to_string());
-        let active_collaboration_mask =
-            Self::initial_collaboration_mask(&config, models_manager.as_ref(), model_override);
+        let active_collaboration_mask = initial_collaboration_mask.or_else(|| {
+            Self::initial_collaboration_mask(&config, models_manager.as_ref(), model_override)
+        });
         let header_model = active_collaboration_mask
             .as_ref()
             .and_then(|mask| mask.model.clone())
@@ -3710,6 +3798,8 @@ impl ChatWidget {
             feedback_audience,
             current_rollout_path: None,
             current_cwd,
+            persisted_plan_path: None,
+            persisted_plan_error: None,
             session_network_proxy: None,
             status_line_invalid_items_warned,
             terminal_title_invalid_items_warned,
@@ -3776,6 +3866,7 @@ impl ChatWidget {
             frame_requester,
             app_event_tx,
             initial_user_message,
+            initial_collaboration_mask,
             enhanced_keys_supported,
             auth_manager,
             models_manager,
@@ -3799,8 +3890,9 @@ impl ChatWidget {
         let model_for_header = model
             .clone()
             .unwrap_or_else(|| DEFAULT_MODEL_DISPLAY_NAME.to_string());
-        let active_collaboration_mask =
-            Self::initial_collaboration_mask(&config, models_manager.as_ref(), model_override);
+        let active_collaboration_mask = initial_collaboration_mask.or_else(|| {
+            Self::initial_collaboration_mask(&config, models_manager.as_ref(), model_override)
+        });
         let header_model = active_collaboration_mask
             .as_ref()
             .and_then(|mask| mask.model.clone())
@@ -3912,6 +4004,8 @@ impl ChatWidget {
             feedback_audience,
             current_rollout_path: None,
             current_cwd,
+            persisted_plan_path: None,
+            persisted_plan_error: None,
             session_network_proxy: None,
             status_line_invalid_items_warned,
             terminal_title_invalid_items_warned,
@@ -3970,6 +4064,7 @@ impl ChatWidget {
             frame_requester,
             app_event_tx,
             initial_user_message,
+            initial_collaboration_mask,
             enhanced_keys_supported,
             auth_manager,
             models_manager,
@@ -3991,8 +4086,9 @@ impl ChatWidget {
         let header_model = model
             .clone()
             .unwrap_or_else(|| session_configured.model.clone());
-        let active_collaboration_mask =
-            Self::initial_collaboration_mask(&config, models_manager.as_ref(), model_override);
+        let active_collaboration_mask = initial_collaboration_mask.or_else(|| {
+            Self::initial_collaboration_mask(&config, models_manager.as_ref(), model_override)
+        });
         let header_model = active_collaboration_mask
             .as_ref()
             .and_then(|mask| mask.model.clone())
@@ -4106,6 +4202,8 @@ impl ChatWidget {
             feedback_audience,
             current_rollout_path: None,
             current_cwd,
+            persisted_plan_path: None,
+            persisted_plan_error: None,
             session_network_proxy: None,
             status_line_invalid_items_warned,
             terminal_title_invalid_items_warned,
@@ -5596,7 +5694,7 @@ impl ChatWidget {
                     }
                 }
                 if let codex_protocol::items::TurnItem::Plan(plan_item) = &item {
-                    self.on_plan_item_completed(plan_item.text.clone());
+                    self.on_plan_item_completed(plan_item.text.clone(), from_replay);
                 }
                 if let codex_protocol::items::TurnItem::AgentMessage(item) = item {
                     self.on_agent_message_item_completed(item);

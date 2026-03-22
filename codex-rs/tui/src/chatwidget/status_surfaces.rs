@@ -334,7 +334,7 @@ impl ChatWidget {
     /// Git repository root wins when available. Otherwise we fall back to the
     /// nearest project config layer so non-git projects can still surface a
     /// stable project label.
-    fn status_line_project_root_for_cwd(&self, cwd: &Path) -> Option<PathBuf> {
+    pub(super) fn project_root_for_cwd(&self, cwd: &Path) -> Option<PathBuf> {
         if let Some(repo_root) = get_git_repo_root(cwd) {
             return Some(repo_root);
         }
@@ -347,15 +347,17 @@ impl ChatWidget {
             )
             .iter()
             .find_map(|layer| match &layer.name {
-                ConfigLayerSource::Project { dot_codex_folder } => {
-                    dot_codex_folder.as_path().parent().map(Path::to_path_buf)
-                }
+                ConfigLayerSource::Project { dot_codex_folder } => dot_codex_folder
+                    .as_path()
+                    .parent()
+                    .filter(|root| cwd.starts_with(root))
+                    .map(Path::to_path_buf),
                 _ => None,
             })
     }
 
     fn status_line_project_root_name_for_cwd(&self, cwd: &Path) -> Option<String> {
-        self.status_line_project_root_for_cwd(cwd).map(|root| {
+        self.project_root_for_cwd(cwd).map(|root| {
             root.file_name()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| format_directory_display(&root, /*max_width*/ None))
